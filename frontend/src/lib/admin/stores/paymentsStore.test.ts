@@ -1,0 +1,101 @@
+import { describe, expect, it, vi } from "vitest";
+
+import { copyPaymentText, createPaymentsStore } from "./paymentsStore.svelte";
+
+describe("payment clipboard", () => {
+  it("reports a copied value and exposes the value when copying is unavailable", async () => {
+    const onToast = vi.fn();
+    const copy = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+
+    await copyPaymentText(710024, "Copied", onToast, copy);
+    await copyPaymentText("provider-ref", "Copied", onToast, copy);
+
+    expect(copy).toHaveBeenNthCalledWith(1, "710024");
+    expect(copy).toHaveBeenNthCalledWith(2, "provider-ref");
+    expect(onToast).toHaveBeenNthCalledWith(1, "Copied");
+    expect(onToast).toHaveBeenNthCalledWith(2, "provider-ref");
+  });
+});
+
+describe("paymentsStore sorting", () => {
+  it("keeps a normalized search while paging and sorting and resets the page for a new user", async () => {
+    const api = vi.fn().mockResolvedValue({ ok: true, payments: [], total: 0 });
+    const store = createPaymentsStore({ api: api as never });
+    store.setSearch("  alice@example.com  ");
+    await vi.waitFor(() => expect(api).toHaveBeenCalledTimes(1));
+    store.setPage(2);
+    await vi.waitFor(() => expect(api).toHaveBeenCalledTimes(2));
+    expect(api.mock.calls[1][0]).toContain(
+      "page=2&page_size=25&sort=date_desc&search=alice%40example.com"
+    );
+    store.setSort("amount_asc");
+    await vi.waitFor(() => expect(api).toHaveBeenCalledTimes(3));
+    expect(api.mock.calls[2][0]).toContain(
+      "page=0&page_size=25&sort=amount_asc&search=alice%40example.com"
+    );
+    store.setSearch("");
+    await vi.waitFor(() => expect(api).toHaveBeenCalledTimes(4));
+    expect(api.mock.calls[3][0]).not.toContain("search=");
+    expect(store.paymentsPage).toBe(0);
+  });
+
+  it("requests the selected server sort and returns to the first page", async () => {
+    const api = vi.fn().mockResolvedValue({
+      ok: true,
+      payments: [],
+      total: 0,
+      page: 0,
+      page_size: 25,
+    });
+    const store = createPaymentsStore({ api: api as never });
+
+    store.setPage(3);
+    await vi.waitFor(() => expect(api).toHaveBeenCalledTimes(1));
+    store.setSort("amount_asc");
+
+    await vi.waitFor(() =>
+      expect(api).toHaveBeenLastCalledWith("/admin/payments?page=0&page_size=25&sort=amount_asc")
+    );
+    expect(store.paymentsPage).toBe(0);
+    expect(store.paymentsSort).toBe("amount_asc");
+  });
+});
+
+describe("paymentsStore actions", () => {
+  function serviceError(status: number, error: string): Error {
+    return Object.assign(new Error("service_unavailable"), {
+      status,
+      payload: { ok: false, error },
+    });
+  }
+
+  it("shows the translated code that a 5xx apply or reverse carries", async () => {
+    const onToast = vi.fn();
+    const api = vi.fn(async (path: string) => {
+      if (path.endsWith("/reverse")) throw serviceError(502, "payment_reversal_panel_failed");
+      if (path.endsWith("/finalize")) throw serviceError(503, "payment_fulfillment_unavailable");
+      return { ok: true, payment: { payment_id: 5 } };
+    });
+    const store = createPaymentsStore({ api: api as never, onToast, at: (key) => key });
+    await store.openPayment(5, { skipPush: true });
+
+    await expect(store.reversePayment("reason", false)).resolves.toBe(false);
+    expect(onToast).toHaveBeenLastCalledWith("error_payment_reversal_panel_failed");
+    await expect(store.finalizePayment("reason", false)).resolves.toBe(false);
+    expect(onToast).toHaveBeenLastCalledWith("error_payment_fulfillment_unavailable");
+    expect(onToast).not.toHaveBeenCalledWith("service_unavailable");
+  });
+
+  it("falls back to a translated message for a rejected action without a code", async () => {
+    const onToast = vi.fn();
+    const api = vi.fn(async (path: string) =>
+      path.endsWith("/reverse") ? { ok: false } : { ok: true, payment: { payment_id: 5 } }
+    );
+    const at = (key: string) => `translated:${key}`;
+    const store = createPaymentsStore({ api: api as never, onToast, at });
+    await store.openPayment(5, { skipPush: true });
+
+    await expect(store.reversePayment("reason", false)).resolves.toBe(false);
+    expect(onToast).toHaveBeenLastCalledWith("translated:payment_reverse_failed");
+  });
+});
